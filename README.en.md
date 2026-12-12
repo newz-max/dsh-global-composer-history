@@ -1,21 +1,28 @@
 # DSH Global Composer History
 
+Press **↑ / ↓** in the DSH composer to recall messages you have already sent — including prompts from **other sessions**.
+
+## Features
+
+| Capability | What it does |
+| --- | --- |
+| **↑ steps back** | On an empty composer, **↑** refills the most recent sent message; keep pressing to walk further back and stop at the oldest record |
+| **↓ restores the draft** | **↓** walks forward; passing the newest record restores the draft you were typing before recall started |
+| **Cross-session recall** | Prompts from up to 5 other sessions active within 30 days merged into the same list, so a previous instruction survives a topic switch |
+| **Never fights input** | Typing, switching sessions, opening the `/` menu, or composing with an IME hands the arrow keys back untouched |
+| **No change to existing behavior** | When global history is unavailable, empty, or disabled, recall falls back to session-only and the composer behaves exactly as before |
+
+## Usage
+
+1. With an empty composer, press **↑** — the last sent message is refilled and your current draft is stashed.
+2. Keep pressing **↑** to walk back; press **↓** to walk forward, and going past the newest record restores the draft.
+3. Works out of the box — no configuration needed.
+
 ![Arrow-key recall of earlier messages](docs/preview.svg)
-
-Press **↑ / ↓** in the DSH composer to recall messages you have already sent. Besides the current session, prompts from your **recent other sessions** are merged into the same list, so a previous instruction is still reachable after switching sessions or topics.
-
-> This is a DSH plugin (bundle). It only adds arrow-key recall to the composer; input, submit, and the command menu keep their existing behavior.
-
-## What it does
-
-- **↑** on a draft pulls back the most recent sent message and stashes the draft you were typing
-- Keep pressing **↑** to walk backwards; it stops at the oldest record
-- **↓** walks forward; going past the newest record restores the stashed draft
-- Typing any other key, switching sessions, opening the `/` menu, or composing with an IME hands the arrow keys back untouched
 
 ## Install
 
-**Market**: DSH Desktop → Plugins → Discover → Add catalog source, point it at any catalog that indexes this package (for example `https://cdn.dsh.so/market/index.json`), then search for `dsh-global-composer-history`.
+**Market**: DSH Desktop → Plugins → Discover → Add catalog source, point it at a catalog that indexes this package (for example `https://cdn.dsh.so/market/index.json`), then search for `dsh-global-composer-history`.
 
 **CLI**:
 
@@ -23,9 +30,7 @@ Press **↑ / ↓** in the DSH composer to recall messages you have already sent
 dsh plugin --profile desktop add dsh-global-composer-history
 ```
 
-bundle composition happens at startup, so fully quit DSH and start it again; reloading the page is not enough.
-
-**Local development**: add the package name to `dsh.profile.bundles` in your profile and point the dependency at the local directory (`link:D:/path/to/composer-history`).
+Bundle composition happens at startup, so fully quit DSH and start it again; reloading the page is not enough.
 
 ## Where the list comes from
 
@@ -34,13 +39,13 @@ Two layers are merged in chronological order:
 | Layer | Source | Notes |
 | --- | --- | --- |
 | Session history | The current session's event window (`user/message` with `source.kind === 'user'`) | Derived live; the newest part, recalled first |
-| Global history | Recent **other** sessions | Loaded once per session bind through `remote.session`: `session.list` enumerates candidates, `session.events` reads each one |
+| Global history | Recent **other** sessions | Loaded once per session bind via `remote.session`: `session.list` enumerates candidates, `session.events` reads each one |
 
-Global records are ordered oldest-session-first and placed before the current session's records. Duplicate text keeps the current-session copy. Global history is a supplement: when it is unavailable, empty, or disabled, recall falls back to session-only behavior.
+Global records are ordered oldest-session-first and placed before the current session's records. Duplicate text keeps the current-session copy. Global history is a supplement, not a replacement: losing any part only shortens the list.
 
 ## Limits
 
-The bounds live in `GLOBAL_DEFAULTS` inside `client.js`, because the Client boot graph carries only `id`/`inject`/`immediately` — `config` from `cordis.patch.yml` never reaches the Client half:
+The bounds live in `GLOBAL_DEFAULTS` inside `client.js` — the Client boot graph carries only `id`/`inject`/`immediately`, so `config` from `cordis.patch.yml` never reaches the Client half:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -54,9 +59,8 @@ Edit `GLOBAL_DEFAULTS` to change them. `normalizeGlobalOptions` still reads a su
 
 ## Compatibility
 
-- DSH Desktop / DSH CLI, DSH 0.2.x
-- Node.js ≥ 20
-- The Client half uses the `conversation.input.overlay` slot from `@deepseek-ai/dsh-client-ui-conversation` and menu state from `@deepseek-ai/dsh-client-ui-input-trigger`; if either is missing it degrades gracefully
+- DSH Desktop / DSH CLI, DSH 0.2.x; Node.js ≥ 20
+- The Client half uses the `conversation.input.overlay` slot from `@deepseek-ai/dsh-client-ui-conversation` and menu state from `@deepseek-ai/dsh-client-ui-input-trigger`; if either is missing it degrades gracefully and the composer behaves as before
 
 ## Development
 
@@ -64,6 +68,17 @@ Edit `GLOBAL_DEFAULTS` to change them. `normalizeGlobalOptions` still reads a su
 npm test          # runs the real client.js inside a stubbed module system
 node --check client.js
 ```
+
+Local debugging: add the package name to `dsh.profile.bundles` in your profile and point the dependency at the local directory (`link:D:/path/to/composer-history`).
+
+| Path | Purpose |
+| --- | --- |
+| `index.js` | Host half, intentionally empty (behavior lives in the Client half) |
+| `client.js` | Client half: slot registration, arrow-key handling, global history loading |
+| `cordis.patch.yml` | bundle insertion row |
+| `locale/*.json` | plugin page title and description |
+| `docs/DETAIL.md` | implementation details |
+| `test/global-history.test.mjs` | tests for merge order and fallbacks |
 
 ## License
 
