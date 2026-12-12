@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Composer history recall",
+    "description": "Recall previously sent messages in the message composer with the up and down arrow keys, including a cross-session global history.",
+    "detail": "docs/DETAIL.md"
+  }
+}

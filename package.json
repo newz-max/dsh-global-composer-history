@@ -1,0 +1,64 @@
+{
+  "name": "dsh-global-composer-history",
+  "version": "1.1.0",
+  "description": "在 DSH 输入框中用上下方向键召回自己发过的消息，并把最近其他会话的历史合并进来（跨会话全局历史）。",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test/global-history.test.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "composer",
+    "history",
+    "prompt-history",
+    "arrow-keys",
+    "cross-session"
+  ],
+  "license": "MIT",
+  "author": "newz-max",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/newz-max/dsh-global-composer-history.git"
+  },
+  "homepage": "https://github.com/newz-max/dsh-global-composer-history",
+  "bugs": {
+    "url": "https://github.com/newz-max/dsh-global-composer-history/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-input-trigger"
+      ]
+    }
+  }
+}
