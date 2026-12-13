@@ -1,6 +1,6 @@
 {
   "name": "dsh-global-composer-history",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "DSH 输入框按 ↑/↓ 召回自己发过的消息，跨会话合并全局历史。",
   "type": "module",
   "main": "./index.js",

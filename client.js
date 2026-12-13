@@ -15,13 +15,13 @@
  *    live from the retained Session binding's event window (`user/message`
  *    events whose `source.kind === 'user'`).
  *  - Global history: direct user prompts from recent *other* sessions, loaded
- *    once per session bind through the Client session controller's Remote
- *    surface (`session.list` to enumerate candidates, then `session.events`
- *    for each). Global records are placed *before* the current session's
- *    records, so the merged list stays chronological and the current session's
- *    prompts (the newest) are recalled first. Global history is a supplement:
- *    when it is unavailable, empty, or disabled, recall falls back to the
- *    session-only behavior.
+ *    through the Client session controller's Remote surface (`session.list`
+ *    to enumerate candidates, then paged `session.events` reads for each).
+ *    Global and session records are merged by durable message time, so the
+ *    newest prompt is recalled first even when it came from another workspace.
+ *    The cache refreshes when another Session reports new user activity.
+ *    Global history is a supplement: when it is unavailable, empty, or
+ *    disabled, recall falls back to the session-only behavior.
  *
  * The Client module registers one entry into the existing
  * `conversation.input.overlay` slot. That slot already lives inside the
@@ -66,6 +66,9 @@ window.__ModuleLoader__.load({
      * window. Only `user/message` events produced by the user (source kind
      * `user`) are recalled; injected context, goal continuations, and other
      * producers keep their own source kinds and are skipped.
+     *
+     * Each record keeps the durable event time so histories from different
+     * sessions can be merged chronologically instead of by layer.
      */
     function extractHistory(entries) {
       const list = [];
@@ -79,7 +82,12 @@ window.__ModuleLoader__.load({
         const source = event.data && event.data.source;
         if (source === null || source === undefined || source.kind !== 'user') continue;
         const text = textOf(event.data && event.data.content);
-        if (text !== '') list.push(text);
+        if (text !== '') {
+          list.push({
+            text,
+            time: typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : 0,
+          });
+        }
       }
       return list;
     }
@@ -133,6 +141,16 @@ window.__ModuleLoader__.load({
     };
 
     /**
+     * Message events read per `session.events` call. `maxMessages` counts every
+     * user and assistant message in the Session log, not just the user prompts
+     * this module keeps, so one page can contain no recallable prompt at all
+     * (long assistant turns and injected context fill it). The loader pages
+     * backwards until it collects enough prompts or reaches this safety bound.
+     */
+    const GLOBAL_PAGE_MESSAGES = 500;
+    const GLOBAL_MAX_PAGES_PER_SESSION = 10;
+
+    /**
      * Normalize the plugin's `config.global` object into a clamped, always-valid
      * bound set. Missing or malformed values fall back to `GLOBAL_DEFAULTS`, so a
      * bad config never breaks recall.
@@ -154,11 +172,53 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Read one Session's latest direct user prompts. `session.events` pages
+     * backwards over message-aligned event windows, but `maxMessages` counts
+     * assistant messages and injected `user/message` context too, so a single
+     * page is often not enough to include even the latest real prompt. Keep
+     * paging until enough prompts are collected or the safety bound is hit;
+     * `beforeSeq` is the exclusive upper offset of the next older page.
+     */
+    async function loadSessionHistory(sessionId, options, remoteSession) {
+      const collected = [];
+      let beforeSeq;
+      for (let pageIndex = 0; pageIndex < GLOBAL_MAX_PAGES_PER_SESSION; pageIndex += 1) {
+        let page;
+        try {
+          const request = {
+            address: { kind: 'session', sessionId },
+            maxMessages: GLOBAL_PAGE_MESSAGES,
+          };
+          if (beforeSeq !== undefined) request.beforeSeq = beforeSeq;
+          const read = await remoteSession.events(request);
+          page = read !== null && read !== undefined && read.ok ? read.value : undefined;
+        } catch (_error) {
+          page = undefined;
+        }
+        if (page === undefined || !Array.isArray(page.records)) break;
+
+        const records = extractHistory(page.records);
+        if (records.length > 0) collected.unshift(...records);
+        if (collected.length >= options.maxMessagesPerSession) break;
+        if (page.hasMore !== true) break;
+
+        const first = page.records[0];
+        const firstEvent = first !== null && first !== undefined && first.type === 'event' ? first.event : undefined;
+        const seq = firstEvent !== null && firstEvent !== undefined && typeof firstEvent.seq === 'number' ? firstEvent.seq : undefined;
+        if (seq === undefined || seq <= 0) break;
+        beforeSeq = seq;
+      }
+      return collected.slice(-options.maxMessagesPerSession);
+    }
+
+    /**
      * Load the bounded, chronological list of direct user prompts from recent
-     * other sessions. `session.list` enumerates candidates (newest activity
-     * first); each candidate is read with one `session.events` page. Every step
-     * degrades to an empty list on failure so recall never blocks on global
-     * history.
+     * other sessions. `session.list` enumerates candidates ordered by latest
+     * user-message activity; blank sessions are skipped because they can never
+     * contribute a prompt and would otherwise consume the candidate budget.
+     * Records are merged by durable event time, then trimmed to the newest
+     * `maxTotal` entries; the previous implementation filled the budget from
+     * the oldest session first, which could drop every recent prompt.
      */
     function loadGlobalHistory(sessionId, options, remoteSession) {
       return (async () => {
@@ -180,106 +240,194 @@ window.__ModuleLoader__.load({
           const id = summary.sessionId;
           if (typeof id !== 'string' || id === '' || id === sessionId) continue;
           if (summary.origin === 'subagent') continue;
+          if (summary.blank === true) continue;
           const updatedAt = typeof summary.updatedAt === 'number' ? summary.updatedAt : 0;
           if (updatedAt < windowStart) continue;
-          candidates.push(id);
-          if (candidates.length >= options.maxSessions) break;
+          candidates.push({ id, updatedAt });
         }
         if (candidates.length === 0) return GLOBAL_EMPTY;
+        candidates.sort((left, right) => right.updatedAt - left.updatedAt);
 
-        // `session.list` orders by newest activity. The cap above keeps the most
-        // recent sessions; walking them oldest-first here makes the concatenated
-        // global list chronological, so the merged recall list stays chronological
-        // as well (global first, current session last).
-        candidates.reverse();
-
+        const selected = candidates.slice(0, options.maxSessions);
+        // Read candidates concurrently: the sequential version delayed the
+        // ready list by one round trip per Session, which is what made a new
+        // prompt appear to reach global history only after a visible lag.
+        const histories = await Promise.all(
+          selected.map((candidate) => loadSessionHistory(candidate.id, options, remoteSession)),
+        );
         const collected = [];
-        for (const id of candidates) {
-          let page;
-          try {
-            const read = await remoteSession.events({
-              address: { kind: 'session', sessionId: id },
-              maxMessages: options.maxMessagesPerSession,
+        for (const [index, records] of histories.entries()) {
+          const candidate = selected[index];
+          for (const record of records) {
+            collected.push({
+              text: record.text,
+              // Event time is authoritative; a synthetic fallback keeps
+              // older/offline records ordered by their Session activity.
+              time: record.time > 0 ? record.time : candidate.updatedAt,
             });
-            page = read !== null && read !== undefined && read.ok ? read.value : undefined;
-          } catch (_error) {
-            page = undefined;
           }
-          if (page === undefined || !Array.isArray(page.records)) continue;
-          for (const text of extractHistory(page.records)) {
-            if (collected.length >= options.maxTotal) break;
-            collected.push(text);
-          }
-          if (collected.length >= options.maxTotal) break;
         }
 
-        // Deduplicate by exact text, preserving first-seen order.
-        const seen = new Set();
-        const unique = [];
-        for (const text of collected) {
-          if (seen.has(text)) continue;
-          seen.add(text);
-          unique.push(text);
-        }
-        if (unique.length > options.maxTotal) return unique.slice(unique.length - options.maxTotal);
-        return unique;
+        // Merge by durable time so the last entry is the newest prompt across
+        // all selected Sessions, not merely the newest entry of one layer.
+        collected.sort((left, right) => left.time - right.time);
+
+        // Keep the latest occurrence of duplicated text.
+        const latestByText = new Map();
+        for (const record of collected) latestByText.set(record.text, record);
+        let unique = [...latestByText.values()].sort((left, right) => left.time - right.time);
+        if (unique.length > options.maxTotal) unique = unique.slice(unique.length - options.maxTotal);
+        return unique.length === 0 ? GLOBAL_EMPTY : unique;
       })();
     }
 
     /**
-     * Return a stable snapshot source for one session's global history, loading
-     * it once and caching the result by session id. When global history is
-     * disabled or the Remote surface is absent, an always-empty source is
-     * returned. The cache is bounded so a long session-switch history cannot
-     * grow without limit.
+     * Fingerprint the activity of every Session except the current one. A new
+     * user prompt changes its Session row's `updatedAt` (fed by the Host's
+     * `api-session/activity` event), so comparing this signature tells a cached
+     * global-history source when it must reload instead of serving records from
+     * before the latest prompt.
      */
-    function globalHistorySourceFor(sessionId, options, remoteSession) {
+    function sessionListSignature(sessionsList, sessionId) {
+      if (sessionsList === undefined || sessionsList === null || typeof sessionsList.getSnapshot !== 'function') return '';
+      let snapshot;
+      try {
+        snapshot = sessionsList.getSnapshot();
+      } catch (_error) {
+        return '';
+      }
+      if (snapshot === null || snapshot === undefined || !Array.isArray(snapshot.ids)
+        || snapshot.byId === null || typeof snapshot.byId !== 'object') return '';
+      const parts = [];
+      for (const id of snapshot.ids) {
+        if (id === sessionId) continue;
+        const row = snapshot.byId[id];
+        if (row === null || row === undefined) continue;
+        const updatedAt = typeof row.updatedAt === 'number' ? row.updatedAt : 0;
+        parts.push(`${id}:${updatedAt}:${row.blank === true ? 1 : 0}`);
+      }
+      return parts.join('|');
+    }
+
+    /**
+     * Return a stable snapshot source for one session's global history. The
+     * source loads on creation, reloads when the activity signature of the
+     * other Sessions changes, and reloads on subscribe when its cached snapshot
+     * predates the current list. When global history is disabled or the Remote
+     * surface is absent, an always-empty source is returned. The cache is
+     * bounded so a long session-switch history cannot grow without limit.
+     */
+    function globalHistorySourceFor(sessionId, options, remoteSession, sessionsList) {
       if (options.enabled === false || remoteSession === undefined || sessionId === undefined) {
         return GLOBAL_ABSENT;
       }
       const cached = globalLoadCache.get(sessionId);
-      if (cached !== undefined) return cached;
+      if (cached !== undefined) {
+        cached.options = options;
+        cached.remoteSession = remoteSession;
+        cached.sessionsList = sessionsList;
+        return cached.source;
+      }
 
-      const listeners = new Set();
-      let published = GLOBAL_EMPTY;
-      const source = {
-        getSnapshot: () => published,
+      const entry = {
+        sessionId,
+        options,
+        remoteSession,
+        sessionsList,
+        listeners: new Set(),
+        published: GLOBAL_EMPTY,
+        signature: sessionListSignature(sessionsList, sessionId),
+        loading: false,
+        rerun: false,
+        loaded: false,
+        source: undefined,
+        refresh: undefined,
+      };
+      const refresh = () => {
+        entry.signature = sessionListSignature(entry.sessionsList, sessionId);
+        if (entry.loading) {
+          entry.rerun = true;
+          return;
+        }
+        entry.loading = true;
+        void loadGlobalHistory(sessionId, entry.options, entry.remoteSession).then(
+          (list) => {
+            entry.loading = false;
+            entry.loaded = true;
+            entry.published = list;
+            for (const listener of entry.listeners) listener();
+            if (entry.rerun) {
+              entry.rerun = false;
+              refresh();
+            }
+          },
+          () => {
+            // Global history is a best-effort supplement; keep any previous
+            // snapshot and retry on the next activity change or subscribe.
+            entry.loading = false;
+            if (entry.rerun) {
+              entry.rerun = false;
+              refresh();
+            }
+          },
+        );
+      };
+      entry.refresh = refresh;
+      entry.source = {
+        getSnapshot: () => entry.published,
         subscribe: (listener) => {
-          listeners.add(listener);
-          return () => { listeners.delete(listener); };
+          entry.listeners.add(listener);
+          const current = sessionListSignature(entry.sessionsList, sessionId);
+          if ((!entry.loaded && !entry.loading) || (entry.loaded && entry.signature !== current)) {
+            refresh();
+          }
+          return () => { entry.listeners.delete(listener); };
         },
       };
-      void loadGlobalHistory(sessionId, options, remoteSession).then(
-        (list) => {
-          published = list;
-          for (const listener of listeners) listener();
-        },
-        () => {
-          // Global history is a best-effort supplement; leave it empty.
-        },
-      );
-      globalLoadCache.set(sessionId, source);
+      globalLoadCache.set(sessionId, entry);
+      refresh();
       if (globalLoadCache.size > GLOBAL_CACHE_LIMIT) {
-        const oldest = globalLoadCache.keys().next().value;
-        if (oldest !== undefined) globalLoadCache.delete(oldest);
+        for (const [key, value] of globalLoadCache) {
+          if (key !== sessionId && value.listeners.size === 0) {
+            globalLoadCache.delete(key);
+            break;
+          }
+        }
       }
-      return source;
+      return entry.source;
     }
 
     /**
-     * Merge global history (older) with the current session's history (newer)
-     * into one chronological list. The session copy of a repeated prompt is the
-     * newer occurrence, so the global copy is dropped and the session copy keeps
-     * its place at the end of the list. An empty side returns the other side's
+     * Merge global history with the current session's history by durable time.
+     * The current session is not necessarily the newest activity: after
+     * switching workspaces, another Session may hold a prompt newer than every
+     * local one, so a layer-concatenation merge would put the wrong entry last
+     * (and recall it first). The session copy of a repeated prompt wins ties,
+     * matching the previous behavior. An empty side returns the other side's
      * reference unchanged so the snapshot stays stable.
      */
     function mergeHistory(globalList, sessionList) {
       if (globalList.length === 0) return sessionList;
       if (sessionList.length === 0) return globalList;
-      const sessionTexts = new Set(sessionList);
-      const remaining = globalList.filter((text) => !sessionTexts.has(text));
-      if (remaining.length === 0) return sessionList;
-      return remaining.concat(sessionList);
+      const merged = [];
+      let globalIndex = 0;
+      let sessionIndex = 0;
+      while (globalIndex < globalList.length && sessionIndex < sessionList.length) {
+        if (globalList[globalIndex].time <= sessionList[sessionIndex].time) {
+          merged.push(globalList[globalIndex]);
+          globalIndex += 1;
+        } else {
+          merged.push(sessionList[sessionIndex]);
+          sessionIndex += 1;
+        }
+      }
+      while (globalIndex < globalList.length) merged.push(globalList[globalIndex++]);
+      while (sessionIndex < sessionList.length) merged.push(sessionList[sessionIndex++]);
+
+      const latestByText = new Map();
+      for (const record of merged) latestByText.set(record.text, record);
+      if (latestByText.size === merged.length) return merged;
+      return [...latestByText.values()].sort((left, right) => left.time - right.time);
     }
 
     // ---- component ---------------------------------------------------------
@@ -354,20 +502,30 @@ window.__ModuleLoader__.load({
               // Already at the oldest record: hold position, no caret move.
               next = indexRef.current;
             }
+            const nextRecord = list[next];
+            if (nextRecord === undefined) {
+              indexRef.current = -1;
+              return;
+            }
             event.preventDefault();
             event.stopPropagation();
-            if (indexRef.current !== next || draftRef.current !== list[next]) {
+            if (indexRef.current !== next || draftRef.current !== nextRecord.text) {
               indexRef.current = next;
-              inputActions.setDraft(list[next]);
+              inputActions.setDraft(nextRecord.text);
             }
           } else {
             if (indexRef.current === -1) return;
             if (indexRef.current < list.length - 1) {
               const next = indexRef.current + 1;
+              const nextRecord = list[next];
+              if (nextRecord === undefined) {
+                indexRef.current = -1;
+                return;
+              }
               event.preventDefault();
               event.stopPropagation();
               indexRef.current = next;
-              inputActions.setDraft(list[next]);
+              inputActions.setDraft(nextRecord.text);
             } else {
               event.preventDefault();
               event.stopPropagation();
@@ -383,7 +541,8 @@ window.__ModuleLoader__.load({
 
       // A draft that is not the recalled entry ends the recall.
       React.useEffect(() => {
-        if (indexRef.current !== -1 && draft !== recallList[indexRef.current]) {
+        const current = indexRef.current === -1 ? undefined : recallList[indexRef.current];
+        if (indexRef.current !== -1 && (current === undefined || draft !== current.text)) {
           indexRef.current = -1;
         }
       }, [draft, recallList]);
@@ -399,12 +558,29 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'sessions', 'remote', 'remote.session'],
       apply(ctx, config) {
         const sessions = ctx.sessions;
+        const sessionsList = sessions === undefined || sessions === null ? undefined : sessions.list;
         const inputTriggers = ctx.get('inputTriggers');
         const remoteSession = ctx.get('remote.session');
         const options = normalizeGlobalOptions(config && config.global);
 
         // Drop cached global loads when the plugin unloads.
         ctx.effect(() => () => { globalLoadCache.clear(); });
+
+        // Refresh any visible global-history source when another Session gets a
+        // new user prompt. The Session list's `updatedAt` is advanced by the
+        // Host's `api-session/activity` event, so this closes the stale-cache
+        // window that previously persisted until a plugin reload.
+        ctx.effect(() => {
+          if (sessionsList === undefined || sessionsList === null || typeof sessionsList.subscribe !== 'function') {
+            return () => {};
+          }
+          return sessionsList.subscribe(() => {
+            for (const entry of globalLoadCache.values()) {
+              if (entry.listeners.size === 0) continue;
+              if (entry.signature !== sessionListSignature(sessionsList, entry.sessionId)) entry.refresh();
+            }
+          });
+        });
 
         ctx.slots.inject('conversation.input.overlay', () => ctx.slots.register({
           name: 'conversation.input.overlay',
@@ -426,7 +602,7 @@ window.__ModuleLoader__.load({
             }
             return {
               history: binding !== undefined ? historySourceOf(binding.eventSource) : ABSENT_HISTORY,
-              globalHistory: globalHistorySourceFor(sessionId, options, remoteSession),
+              globalHistory: globalHistorySourceFor(sessionId, options, remoteSession, sessionsList),
               menuStore: menuStoreOf(controller),
             };
           },

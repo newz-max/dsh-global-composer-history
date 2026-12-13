@@ -38,10 +38,10 @@ Two layers are merged in chronological order:
 
 | Layer | Source | Notes |
 | --- | --- | --- |
-| Session history | The current session's event window (`user/message` with `source.kind === 'user'`) | Derived live; the newest part, recalled first |
-| Global history | Recent **other** sessions | Loaded once per session bind via `remote.session`: `session.list` enumerates candidates, `session.events` reads each one |
+| Session history | The current session's event window (`user/message` with `source.kind === 'user'`) | Derived live |
+| Global history | Recent **other** sessions | Loaded via `remote.session`: `session.list` enumerates candidates, `session.events` pages backwards for user prompts; cached results refresh when another session reports new user activity |
 
-Global records are ordered oldest-session-first and placed before the current session's records. Duplicate text keeps the current-session copy. Global history is a supplement, not a replacement: losing any part only shortens the list.
+Both layers are merged into one timeline by durable message time, not by layer order. Duplicate text keeps the newest occurrence. Global history is a supplement, not a replacement: losing any part only shortens the list.
 
 ## Limits
 
@@ -50,8 +50,8 @@ The bounds live in `GLOBAL_DEFAULTS` inside `client.js` — the Client boot grap
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Set to `false` for session-only recall |
-| `maxSessions` | `5` | Candidate sessions, newest activity first (current and subagent sessions excluded) |
-| `maxMessagesPerSession` | `40` | Prompts read per candidate session |
+| `maxSessions` | `5` | Candidate sessions, newest activity first (current, subagent, and blank sessions excluded) |
+| `maxMessagesPerSession` | `40` | User prompts kept per candidate session (reads page backwards until enough are found or a safety bound is reached) |
 | `maxTotal` | `50` | Global records kept after de-duplication |
 | `windowDays` | `30` | Only sessions active within this many days |
 

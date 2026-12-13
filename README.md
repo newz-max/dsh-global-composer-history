@@ -39,9 +39,9 @@ dsh plugin --profile desktop add dsh-global-composer-history
 | 层 | 来源 | 说明 |
 | --- | --- | --- |
 | 会话内历史 | 当前会话的事件窗口（`user/message` 且 `source.kind === 'user'`） | 实时派生，最新的部分，优先被召回 |
-| 全局历史 | 最近若干个**其他**会话 | 会话绑定时经 `remote.session` 加载：`session.list` 枚举候选、`session.events` 读取历史，每个会话只加载一次 |
+| 全局历史 | 最近若干个**其他**会话 | 会话绑定时经 `remote.session` 加载：`session.list` 枚举候选、`session.events` 向前翻页读取用户消息；其他会话产生新用户消息时自动刷新缓存 |
 
-全局历史按会话最近活动时间从旧到新排列，置于当前会话历史之前；同一文本重复出现时以会话内副本为准。它是补充而非替代，缺任何一环都只是少一段历史。
+两层记录按消息时间合并成一条时间线，而不是简单把全局层排在会话层前面；同一文本重复出现时保留最新一次。全局历史是补充而非替代，缺任何一环都只是少一段历史。
 
 ## 上限
 
@@ -50,8 +50,8 @@ dsh plugin --profile desktop add dsh-global-composer-history
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 改为 `false` 即完全回退为仅会话内历史 |
-| `maxSessions` | `5` | 候选会话数（按最近活动排序，排除当前会话与子代理会话） |
-| `maxMessagesPerSession` | `40` | 每个候选会话读取的消息条数 |
+| `maxSessions` | `5` | 候选会话数（按最近活动排序，排除当前会话、子代理会话与空白会话） |
+| `maxMessagesPerSession` | `40` | 每个候选会话保留的用户消息条数（读取时向前翻页直到凑够或到达安全上限） |
 | `maxTotal` | `50` | 去重后保留的全局历史总条数 |
 | `windowDays` | `30` | 只取最近若干天内有活动的会话 |
 
