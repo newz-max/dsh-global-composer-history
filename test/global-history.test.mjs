@@ -114,6 +114,42 @@ function sessionListStore(rows = {}) {
   }
 }
 
+/** One Workspace row with an authoritative Session membership list. */
+function workspaceOf(workspaceId, sessionIds) {
+  return {
+    workspaceId,
+    path: `C:/workspaces/${workspaceId}`,
+    title: workspaceId,
+    sessionIds,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  }
+}
+
+/** A mutable stand-in for `ctx.workspaces.list`. */
+function workspaceStore(items = []) {
+  let snapshot = {
+    items,
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    state: 'idle',
+    phase: 'ready',
+    error: null,
+  }
+  const listeners = new Set()
+  return {
+    getSnapshot: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    update(nextItems) {
+      snapshot = { ...snapshot, items: nextItems }
+      for (const listener of listeners) listener()
+    },
+  }
+}
+
 /** Mount the plugin against a fake Remote namespace and return its slot entry. */
 function mount(remote, options = {}) {
   const sessionId = options.sessionId ?? 'session-current'
@@ -128,6 +164,7 @@ function mount(remote, options = {}) {
     },
     get: (name) => {
       if (name === 'remote.session') return remote
+      if (name === 'workspaces') return options.workspaces === undefined ? undefined : { list: options.workspaces }
       if (name === 'inputTriggers') {
         return { sessionOf: () => ({ menu: { getSnapshot: () => ({ open: false }) } }) }
       }
@@ -425,6 +462,122 @@ async function loadIsCachedPerSession() {
   assert.equal(calls.filter((call) => call.method === 'list').length, 1, 'no second load for the same session')
 }
 
+async function workspaceScopedHistory() {
+  const now = Date.now()
+  const summaries = [
+    summary('session-current', now),
+    summary('session-same-workspace', now - DAY),
+    summary('session-other-workspace', now - 2 * DAY),
+    summary('session-ungrouped', now - 3 * DAY),
+  ]
+  const records = {
+    'session-same-workspace': [userEvent('same workspace prompt', now - DAY)],
+    'session-other-workspace': [userEvent('other workspace prompt', now - 2 * DAY)],
+    'session-ungrouped': [userEvent('ungrouped prompt', now - 3 * DAY)],
+  }
+  const workspaces = workspaceStore([
+    workspaceOf('workspace-a', ['session-current', 'session-same-workspace']),
+    workspaceOf('workspace-b', ['session-other-workspace']),
+  ])
+  const { props } = mount(remoteOf({ summaries, records }), { workspaces })
+  await settle()
+
+  assert.deepEqual(
+    textsOf(props.globalHistory.getSnapshot()),
+    ['same workspace prompt'],
+    'the default scope only recalls Sessions accounted by the current Workspace',
+  )
+}
+
+async function workspaceScopeDoesNotLeakBetweenGroups() {
+  const now = Date.now()
+  const summaries = [
+    summary('session-current', now),
+    summary('session-same-workspace', now - DAY),
+    summary('session-other-workspace', now - 2 * DAY),
+    summary('session-ungrouped', now - 3 * DAY),
+  ]
+  const records = {
+    'session-same-workspace': [userEvent('same workspace prompt', now - DAY)],
+    'session-other-workspace': [userEvent('other workspace prompt', now - 2 * DAY)],
+    'session-ungrouped': [userEvent('ungrouped prompt', now - 3 * DAY)],
+  }
+  const workspaces = workspaceStore([
+    workspaceOf('workspace-a', ['session-current', 'session-same-workspace']),
+    workspaceOf('workspace-b', ['session-other-workspace']),
+  ])
+  const scoped = mount(remoteOf({ summaries, records }), { workspaces })
+  await settle()
+  assert.deepEqual(
+    textsOf(scoped.props.globalHistory.getSnapshot()),
+    ['same workspace prompt'],
+  )
+
+  const global = mount(remoteOf({ summaries, records }), {
+    workspaces,
+    config: { global: { scope: 'global' } },
+  })
+  await settle()
+  assert.deepEqual(
+    textsOf(global.props.globalHistory.getSnapshot()),
+    ['ungrouped prompt', 'other workspace prompt', 'same workspace prompt'],
+    'scope: global restores the cross-workspace list',
+  )
+
+  const ungroupedSummaries = [
+    summary('session-current-ungrouped', now),
+    summary('session-same-workspace', now - DAY),
+    summary('session-ungrouped', now - 3 * DAY),
+  ]
+  const ungroupedRecords = {
+    'session-same-workspace': [userEvent('same workspace prompt', now - DAY)],
+    'session-ungrouped': [userEvent('ungrouped prompt', now - 3 * DAY)],
+  }
+  const ungrouped = mount(remoteOf({ summaries: ungroupedSummaries, records: ungroupedRecords }), {
+    workspaces,
+    sessionId: 'session-current-ungrouped',
+  })
+  await settle()
+  assert.deepEqual(
+    textsOf(ungrouped.props.globalHistory.getSnapshot()),
+    ['ungrouped prompt'],
+    'a Session outside every Workspace only recalls other ungrouped Sessions',
+  )
+}
+
+async function workspaceMembershipChangeRefreshesCache() {
+  const now = Date.now()
+  const summaries = [
+    summary('session-current', now),
+    summary('session-other', now - DAY),
+    summary('session-elsewhere', now - 2 * DAY),
+  ]
+  const records = {
+    'session-other': [userEvent('moved prompt', now - DAY)],
+    'session-elsewhere': [userEvent('elsewhere prompt', now - 2 * DAY)],
+  }
+  const workspaces = workspaceStore([
+    workspaceOf('workspace-a', ['session-current']),
+    workspaceOf('workspace-b', ['session-other', 'session-elsewhere']),
+  ])
+  const { props } = mount(remoteOf({ summaries, records }), { workspaces })
+  const unsubscribe = props.globalHistory.subscribe(() => {})
+  await settle()
+  assert.deepEqual(textsOf(props.globalHistory.getSnapshot()), [], 'no same-Workspace history yet')
+
+  workspaces.update([
+    workspaceOf('workspace-a', ['session-current', 'session-other']),
+    workspaceOf('workspace-b', ['session-elsewhere']),
+  ])
+  await settle()
+  assert.deepEqual(
+    textsOf(props.globalHistory.getSnapshot()),
+    ['moved prompt'],
+    'moving a Session into the current Workspace refreshes the cached list',
+  )
+  unsubscribe()
+}
+
 await globalHistoryLoads()
 await buriedPromptsAreStillLoaded()
 await maxTotalKeepsNewestPrompts()
@@ -432,4 +585,7 @@ await mergeUsesDurableTimeAcrossSessions()
 await cacheRefreshesWhenAnotherSessionGetsAPrompt()
 await disabledAndFailures()
 await loadIsCachedPerSession()
+await workspaceScopedHistory()
+await workspaceScopeDoesNotLeakBetweenGroups()
+await workspaceMembershipChangeRefreshesCache()
 console.log('composer-history: global history tests passed')

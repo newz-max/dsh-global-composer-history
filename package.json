@@ -1,7 +1,7 @@
 {
   "name": "dsh-global-composer-history",
-  "version": "1.1.1",
-  "description": "DSH 输入框按 ↑/↓ 召回自己发过的消息，跨会话合并全局历史。",
+  "version": "1.2.0",
+  "description": "DSH 输入框按 ↑/↓ 召回自己发过的消息，默认按当前工作区隔离，可切换跨工作区全局历史。",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -48,7 +48,8 @@
     "url": "https://github.com/newz-max/dsh-global-composer-history/issues"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20",
+    "dsh": "^0.3.0-rc.2"
   },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
@@ -56,6 +57,7 @@
       "platform": "web",
       "immediately": true,
       "inject": [
+        "@deepseek-ai/dsh-api-workspace-controller",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-input-trigger"
       ]

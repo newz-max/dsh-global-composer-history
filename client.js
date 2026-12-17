@@ -14,13 +14,16 @@
  *  - Session history: the current session's own direct user prompts, derived
  *    live from the retained Session binding's event window (`user/message`
  *    events whose `source.kind === 'user'`).
- *  - Global history: direct user prompts from recent *other* sessions, loaded
- *    through the Client session controller's Remote surface (`session.list`
- *    to enumerate candidates, then paged `session.events` reads for each).
- *    Global and session records are merged by durable message time, so the
- *    newest prompt is recalled first even when it came from another workspace.
- *    The cache refreshes when another Session reports new user activity.
- *    Global history is a supplement: when it is unavailable, empty, or
+ *  - Cross-session history: direct user prompts from recent *other* sessions,
+ *    loaded through the Client session controller's Remote surface
+ *    (`session.list` to enumerate candidates, then paged `session.events`
+ *    reads for each). By default the candidates are restricted to the current
+ *    Session's Workspace, so a workspace only recalls prompts sent in that
+ *    same workspace; `scope: 'global'` restores the older cross-workspace
+ *    behavior. Global and session records are merged by durable message time,
+ *    so the newest prompt is recalled first. The cache refreshes when another
+ *    Session reports new user activity or the Workspace membership changes.
+ *    Cross-session history is a supplement: when it is unavailable, empty, or
  *    disabled, recall falls back to the session-only behavior.
  *
  * The Client module registers one entry into the existing
@@ -30,10 +33,10 @@
  * resolves the retained Session binding's event window and derives the
  * chronological list of direct user prompts, resolves the input-trigger
  * controller's menu store to stay out of the way while a candidate menu is
- * open, and starts the bounded global-history load.
+ * open, and starts the bounded cross-session history load.
  *
- * Global-history bounds are built into this module (`GLOBAL_DEFAULTS`):
- * `enabled`, `maxSessions`, `maxMessagesPerSession`, `maxTotal`, and
+ * Cross-session history bounds are built into this module (`GLOBAL_DEFAULTS`):
+ * `enabled`, `scope`, `maxSessions`, `maxMessagesPerSession`, `maxTotal`, and
  * `windowDays`. A composition that supplies the plugin's `config.global` may
  * override them, but the Client boot graph carries no patch config, so the
  * built-in values are the effective ones; edit `GLOBAL_DEFAULTS` to change the
@@ -134,6 +137,7 @@ window.__ModuleLoader__.load({
     /** Built-in global-history bounds; edit here when the defaults must change. */
     const GLOBAL_DEFAULTS = {
       enabled: true,
+      scope: 'workspace',
       maxSessions: 5,
       maxMessagesPerSession: 40,
       maxTotal: 50,
@@ -162,8 +166,10 @@ window.__ModuleLoader__.load({
         if (!Number.isFinite(n)) return fallback;
         return Math.min(max, Math.max(min, Math.trunc(n)));
       };
+      const defaultScope = GLOBAL_DEFAULTS.scope === 'global' ? 'global' : 'workspace';
       return {
-        enabled: source.enabled !== false,
+        enabled: typeof source.enabled === 'boolean' ? source.enabled : GLOBAL_DEFAULTS.enabled !== false,
+        scope: source.scope === 'workspace' || source.scope === 'global' ? source.scope : defaultScope,
         maxSessions: intOf(source.maxSessions, GLOBAL_DEFAULTS.maxSessions, 1, 50),
         maxMessagesPerSession: intOf(source.maxMessagesPerSession, GLOBAL_DEFAULTS.maxMessagesPerSession, 1, 200),
         maxTotal: intOf(source.maxTotal, GLOBAL_DEFAULTS.maxTotal, 1, 200),
@@ -220,10 +226,13 @@ window.__ModuleLoader__.load({
      * `maxTotal` entries; the previous implementation filled the budget from
      * the oldest session first, which could drop every recent prompt.
      */
-    function loadGlobalHistory(sessionId, options, remoteSession) {
+    function loadGlobalHistory(sessionId, options, remoteSession, workspacesList) {
       return (async () => {
         const now = Date.now();
         const windowStart = now - options.windowDays * 86400000;
+        const workspaceScope = options.scope === 'workspace'
+          ? workspaceScopeOf(workspacesList, sessionId)
+          : undefined;
 
         let summaries;
         try {
@@ -241,6 +250,10 @@ window.__ModuleLoader__.load({
           if (typeof id !== 'string' || id === '' || id === sessionId) continue;
           if (summary.origin === 'subagent') continue;
           if (summary.blank === true) continue;
+          if (workspaceScope !== undefined) {
+            if (workspaceScope.kind === 'workspace' && !workspaceScope.memberIds.has(id)) continue;
+            if (workspaceScope.kind === 'ungrouped' && workspaceScope.allMemberIds.has(id)) continue;
+          }
           const updatedAt = typeof summary.updatedAt === 'number' ? summary.updatedAt : 0;
           if (updatedAt < windowStart) continue;
           candidates.push({ id, updatedAt });
@@ -282,6 +295,62 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Read the Workspace Controller snapshot, or undefined when the Workspace
+     * projection is absent or not yet readable.
+     */
+    function workspaceSnapshotOf(workspacesList) {
+      if (workspacesList === undefined || workspacesList === null
+        || typeof workspacesList.getSnapshot !== 'function') return undefined;
+      try {
+        return workspacesList.getSnapshot();
+      } catch (_error) {
+        return undefined;
+      }
+    }
+
+    /**
+     * Resolve the Workspace group that owns one Session. A Session accounted by
+     * a Workspace recalls only that Workspace's Sessions; a Session outside
+     * every Workspace recalls only the other ungrouped Sessions. `undefined`
+     * means the Workspace projection is unavailable or still loading, so the
+     * loader keeps the historical cross-workspace behavior until it is ready.
+     */
+    function workspaceScopeOf(workspacesList, sessionId) {
+      const snapshot = workspaceSnapshotOf(workspacesList);
+      if (snapshot === undefined || snapshot.phase !== 'ready' || !Array.isArray(snapshot.items)) return undefined;
+      const allMemberIds = new Set();
+      let owner;
+      for (const workspace of snapshot.items) {
+        if (workspace === null || workspace === undefined || !Array.isArray(workspace.sessionIds)) continue;
+        for (const id of workspace.sessionIds) allMemberIds.add(id);
+        if (owner === undefined && workspace.sessionIds.includes(sessionId)) owner = workspace;
+      }
+      if (owner !== undefined) {
+        return { kind: 'workspace', workspaceId: owner.workspaceId, memberIds: new Set(owner.sessionIds) };
+      }
+      return { kind: 'ungrouped', allMemberIds };
+    }
+
+    /**
+     * Fingerprint the Workspace membership relevant to one Session. A Workspace
+     * membership change must invalidate the cached cross-session list just as a
+     * new prompt does, otherwise a move between Workspaces would keep serving
+     * the previous scope.
+     */
+    function workspaceScopeSignature(workspacesList, sessionId) {
+      const snapshot = workspaceSnapshotOf(workspacesList);
+      if (snapshot === undefined) return '';
+      const phase = typeof snapshot.phase === 'string' ? snapshot.phase : '';
+      if (phase !== 'ready') return `phase:${phase}`;
+      const scope = workspaceScopeOf(workspacesList, sessionId);
+      if (scope === undefined) return `phase:${phase}`;
+      if (scope.kind === 'workspace') {
+        return `workspace:${scope.workspaceId}:${[...scope.memberIds].join(',')}`;
+      }
+      return `ungrouped:${[...scope.allMemberIds].join(',')}`;
+    }
+
+    /**
      * Fingerprint the activity of every Session except the current one. A new
      * user prompt changes its Session row's `updatedAt` (fed by the Host's
      * `api-session/activity` event), so comparing this signature tells a cached
@@ -317,7 +386,7 @@ window.__ModuleLoader__.load({
      * surface is absent, an always-empty source is returned. The cache is
      * bounded so a long session-switch history cannot grow without limit.
      */
-    function globalHistorySourceFor(sessionId, options, remoteSession, sessionsList) {
+    function globalHistorySourceFor(sessionId, options, remoteSession, sessionsList, workspacesList) {
       if (options.enabled === false || remoteSession === undefined || sessionId === undefined) {
         return GLOBAL_ABSENT;
       }
@@ -326,6 +395,7 @@ window.__ModuleLoader__.load({
         cached.options = options;
         cached.remoteSession = remoteSession;
         cached.sessionsList = sessionsList;
+        cached.workspacesList = workspacesList;
         return cached.source;
       }
 
@@ -334,9 +404,11 @@ window.__ModuleLoader__.load({
         options,
         remoteSession,
         sessionsList,
+        workspacesList,
         listeners: new Set(),
         published: GLOBAL_EMPTY,
         signature: sessionListSignature(sessionsList, sessionId),
+        workspaceSignature: workspaceScopeSignature(workspacesList, sessionId),
         loading: false,
         rerun: false,
         loaded: false,
@@ -345,12 +417,13 @@ window.__ModuleLoader__.load({
       };
       const refresh = () => {
         entry.signature = sessionListSignature(entry.sessionsList, sessionId);
+        entry.workspaceSignature = workspaceScopeSignature(entry.workspacesList, sessionId);
         if (entry.loading) {
           entry.rerun = true;
           return;
         }
         entry.loading = true;
-        void loadGlobalHistory(sessionId, entry.options, entry.remoteSession).then(
+        void loadGlobalHistory(sessionId, entry.options, entry.remoteSession, entry.workspacesList).then(
           (list) => {
             entry.loading = false;
             entry.loaded = true;
@@ -378,7 +451,9 @@ window.__ModuleLoader__.load({
         subscribe: (listener) => {
           entry.listeners.add(listener);
           const current = sessionListSignature(entry.sessionsList, sessionId);
-          if ((!entry.loaded && !entry.loading) || (entry.loaded && entry.signature !== current)) {
+          const currentWorkspace = workspaceScopeSignature(entry.workspacesList, sessionId);
+          if ((!entry.loaded && !entry.loading)
+            || (entry.loaded && (entry.signature !== current || entry.workspaceSignature !== currentWorkspace))) {
             refresh();
           }
           return () => { entry.listeners.delete(listener); };
@@ -555,10 +630,12 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'sessions', 'remote', 'remote.session'],
+      inject: ['slots', 'sessions', 'workspaces', 'remote', 'remote.session'],
       apply(ctx, config) {
         const sessions = ctx.sessions;
         const sessionsList = sessions === undefined || sessions === null ? undefined : sessions.list;
+        const workspaces = ctx.get('workspaces');
+        const workspacesList = workspaces === undefined || workspaces === null ? undefined : workspaces.list;
         const inputTriggers = ctx.get('inputTriggers');
         const remoteSession = ctx.get('remote.session');
         const options = normalizeGlobalOptions(config && config.global);
@@ -578,6 +655,21 @@ window.__ModuleLoader__.load({
             for (const entry of globalLoadCache.values()) {
               if (entry.listeners.size === 0) continue;
               if (entry.signature !== sessionListSignature(sessionsList, entry.sessionId)) entry.refresh();
+            }
+          });
+        });
+
+        // Refresh visible sources when Workspace membership changes. The
+        // Workspace projection can arrive after the first list load, and a
+        // Session can be added to or removed from a Workspace at any time.
+        ctx.effect(() => {
+          if (workspacesList === undefined || workspacesList === null || typeof workspacesList.subscribe !== 'function') {
+            return () => {};
+          }
+          return workspacesList.subscribe(() => {
+            for (const entry of globalLoadCache.values()) {
+              if (entry.listeners.size === 0) continue;
+              if (entry.workspaceSignature !== workspaceScopeSignature(workspacesList, entry.sessionId)) entry.refresh();
             }
           });
         });
@@ -602,7 +694,7 @@ window.__ModuleLoader__.load({
             }
             return {
               history: binding !== undefined ? historySourceOf(binding.eventSource) : ABSENT_HISTORY,
-              globalHistory: globalHistorySourceFor(sessionId, options, remoteSession, sessionsList),
+              globalHistory: globalHistorySourceFor(sessionId, options, remoteSession, sessionsList, workspacesList),
               menuStore: menuStoreOf(controller),
             };
           },

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Composer history recall",
-    "description": "Recall previously sent messages in the message composer with the up and down arrow keys, including a cross-session global history.",
+    "description": "Recall previously sent messages in the message composer with the up and down arrow keys, scoped to the current workspace by default with an optional cross-workspace global history.",
     "detail": "docs/DETAIL.md"
   }
 }
